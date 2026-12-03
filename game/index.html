@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>NEON RUSH — one prompt, one game</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0a0018; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; touch-action: none; }
+  #game { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+// NEON RUSH — built from one prompt by an AI agent for make.fun
+// Dodge the barriers, grab the orbs. 3 lives. Speed keeps rising.
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  computeLanes();
+}
+window.addEventListener("resize", resize);
+
+const LANES = 3;
+let laneX = [0, 0, 0];
+let roadW = 0;
+function computeLanes() {
+  roadW = Math.min(W * 0.86, 560);
+  const cx = W / 2;
+  const gap = roadW / LANES;
+  laneX = [cx - gap, cx, cx + gap];
+}
+
+// ---- audio (tiny synth blips, created on first gesture) ----
+let audio = null;
+function beep(freq, dur, type, vol) {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type || "square"; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.08, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + dur);
+    o.connect(g); g.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) { /* audio is optional */ }
+}
+
+// ---- game state ----
+const S = {
+  started: false, over: false,
+  lane: 1, shipX: 0, targetX: 0,
+  score: 0, best: 0, lives: 3, combo: 0, bestCombo: 0,
+  time: 0, speed: 0, spawnT: 0, invuln: 0,
+  obstacles: [], orbs: [], particles: [], stars: [],
+  shake: 0, flash: 0, floaters: []
+};
+try { S.best = parseInt(localStorage.getItem("neon-rush-best") || "0", 10) || 0; } catch (e) {}
+
+function reset() {
+  S.started = true; S.over = false;
+  S.lane = 1; S.score = 0; S.lives = 3; S.combo = 0; S.bestCombo = 0;
+  S.time = 0; S.speed = 420; S.spawnT = 0; S.invuln = 0;
+  S.obstacles = []; S.orbs = []; S.particles = []; S.floaters = [];
+  S.shake = 0; S.flash = 0;
+  S.shipX = laneX[1]; S.targetX = laneX[1];
+}
+
+function move(dir) {
+  if (!S.started || S.over) return;
+  const nl = Math.max(0, Math.min(LANES - 1, S.lane + dir));
+  if (nl !== S.lane) { S.lane = nl; S.targetX = laneX[nl]; beep(520, 0.06, "sine", 0.05); }
+}
+
+function spawnPattern() {
+  // always leave at least one lane open
+  const blocked = [];
+  const nBlocked = Math.random() < 0.45 ? 2 : 1;
+  while (blocked.length < nBlocked) {
+    const l = Math.floor(Math.random() * LANES);
+    if (!blocked.includes(l)) blocked.push(l);
+  }
+  for (const l of blocked) {
+    S.obstacles.push({ lane: l, y: -90, w: roadW / LANES * 0.82, h: 74, kind: Math.random() < 0.25 ? "spike" : "block" });
+  }
+  // orb in a free lane, sometimes
+  const free = [0, 1, 2].filter(l => !blocked.includes(l));
+  if (free.length && Math.random() < 0.6) {
+    const l = free[Math.floor(Math.random() * free.length)];
+    S.orbs.push({ lane: l, y: -90 - Math.random() * 160, r: 26 });
+  }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 120 + Math.random() * 320;
+    S.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.5 + Math.random() * 0.4, max: 0.9, color, r: 3 + Math.random() * 5 });
+  }
+}
+
+function update(dt) {
+  S.time += dt;
+  S.speed = Math.min(900, 420 + S.time * 7);
+  S.spawnT -= dt * 1000;
+  if (S.spawnT <= 0) {
+    spawnPattern();
+    S.spawnT = Math.max(460, 780 - S.time * 5);
+  }
+  // ship glide
+  S.shipX += (S.targetX - S.shipX) * Math.min(1, dt * 14);
+  const shipY = H * 0.82;
+  // obstacles
+  for (let i = S.obstacles.length - 1; i >= 0; i--) {
+    const o = S.obstacles[i];
+    o.y += S.speed * dt;
+    if (o.y > H + 120) { S.obstacles.splice(i, 1); continue; }
+    if (S.invuln <= 0 && Math.abs(o.y - shipY) < 78 && o.lane === S.lane) {
+      S.lives--; S.combo = 0; S.invuln = 2.0; S.shake = 16; S.flash = 0.5;
+      burst(S.shipX, shipY, "#ff2d78", 26);
+      beep(140, 0.35, "sawtooth", 0.12);
+      S.obstacles.splice(i, 1);
+      if (S.lives <= 0) { gameOver(); return; }
+    }
+  }
+  // orbs
+  for (let i = S.orbs.length - 1; i >= 0; i--) {
+    const o = S.orbs[i];
+    o.y += S.speed * dt;
+    if (o.y > H + 80) { S.orbs.splice(i, 1); continue; }
+    if (Math.abs(o.y - shipY) < 84 && o.lane === S.lane) {
+      S.combo++; S.bestCombo = Math.max(S.bestCombo, S.combo);
+      const gain = 10 * Math.min(S.combo, 8);
+      S.score += gain;
+      S.floaters.push({ x: S.shipX, y: shipY - 70, text: "+" + gain, life: 0.9 });
+      burst(o.x ?? laneX[o.lane], o.y, "#22e6ff", 12);
+      beep(660 + Math.min(S.combo, 8) * 60, 0.12, "sine", 0.09);
+      S.orbs.splice(i, 1);
+    }
+  }
+  // passive score for survival
+  S.score += dt * 2;
+  // particles
+  for (let i = S.particles.length - 1; i >= 0; i--) {
+    const p = S.particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if (p.life <= 0) S.particles.splice(i, 1);
+  }
+  for (let i = S.floaters.length - 1; i >= 0; i--) {
+    const f = S.floaters[i];
+    f.y -= 60 * dt; f.life -= dt;
+    if (f.life <= 0) S.floaters.splice(i, 1);
+  }
+  if (S.invuln > 0) S.invuln -= dt;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 40);
+  if (S.flash > 0) S.flash = Math.max(0, S.flash - dt * 1.6);
+}
+
+function gameOver() {
+  S.over = true; S.started = false;
+  S.score = Math.floor(S.score);
+  if (S.score > S.best) {
+    S.best = S.score;
+    try { localStorage.setItem("neon-rush-best", String(S.best)); } catch (e) {}
+  }
+  beep(90, 0.6, "sawtooth", 0.12);
+}
+
+// ---- drawing ----
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a0018");
+  g.addColorStop(0.55, "#1b0533");
+  g.addColorStop(1, "#2b0a4a");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // stars
+  ctx.fillStyle = "#ffffff";
+  for (const s of S.stars) {
+    ctx.globalAlpha = 0.25 + 0.55 * Math.abs(Math.sin(S.time * s.tw + s.ph));
+    ctx.fillRect(s.x * W, (s.y * H + S.time * s.vy) % H, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+  // sun
+  const sunR = Math.min(W * 0.32, 190);
+  const sunY = H * 0.2;
+  const sg = ctx.createRadialGradient(W / 2, sunY, 10, W / 2, sunY, sunR);
+  sg.addColorStop(0, "rgba(255, 94, 168, 0.9)");
+  sg.addColorStop(0.6, "rgba(255, 45, 120, 0.45)");
+  sg.addColorStop(1, "rgba(255, 45, 120, 0)");
+  ctx.fillStyle = sg;
+  ctx.beginPath(); ctx.arc(W / 2, sunY, sunR, 0, Math.PI * 2); ctx.fill();
+  // road
+  const roadTop = H * 0.3, roadBottom = H;
+  ctx.fillStyle = "#12042a";
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - roadW / 2, roadTop);
+  ctx.lineTo(W / 2 + roadW / 2, roadTop);
+  ctx.lineTo(W / 2 + roadW * 0.72, roadBottom);
+  ctx.lineTo(W / 2 - roadW * 0.72, roadBottom);
+  ctx.closePath(); ctx.fill();
+  // lane lines
+  ctx.strokeStyle = "rgba(34, 230, 255, 0.35)";
+  ctx.lineWidth = 3;
+  ctx.setLineDash([26, 30]);
+  ctx.lineDashOffset = -(S.time * S.speed * 0.6) % 56;
+  for (const k of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(W / 2 + k * roadW / 6, roadTop);
+    ctx.lineTo(W / 2 + k * roadW * 0.36, roadBottom);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  // road edges
+  ctx.strokeStyle = "#ff2d78";
+  ctx.lineWidth = 5;
+  ctx.shadowColor = "#ff2d78"; ctx.shadowBlur = 18;
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - roadW / 2, roadTop); ctx.lineTo(W / 2 - roadW * 0.72, roadBottom);
+  ctx.moveTo(W / 2 + roadW / 2, roadTop); ctx.lineTo(W / 2 + roadW * 0.72, roadBottom);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+
+function drawShip(x, y) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (S.invuln > 0 && Math.floor(S.time * 14) % 2 === 0) ctx.globalAlpha = 0.35;
+  // flame
+  const fl = 26 + Math.sin(S.time * 30) * 10;
+  const fg = ctx.createLinearGradient(0, 20, 0, 20 + fl);
+  fg.addColorStop(0, "rgba(255, 200, 60, 0.95)");
+  fg.addColorStop(1, "rgba(255, 45, 120, 0)");
+  ctx.fillStyle = fg;
+  ctx.beginPath();
+  ctx.moveTo(-12, 22); ctx.lineTo(0, 22 + fl); ctx.lineTo(12, 22); ctx.closePath(); ctx.fill();
+  // hull
+  ctx.shadowColor = "#22e6ff"; ctx.shadowBlur = 22;
+  ctx.fillStyle = "#0ff0ff";
+  ctx.beginPath();
+  ctx.moveTo(0, -42); ctx.lineTo(26, 26); ctx.lineTo(10, 18); ctx.lineTo(-10, 18); ctx.lineTo(-26, 26);
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#ff2d78";
+  ctx.beginPath(); ctx.arc(0, -6, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+  drawBackground();
+  const shipY = H * 0.82;
+  // orbs
+  for (const o of S.orbs) {
+    const x = laneX[o.lane];
+    ctx.save();
+    ctx.shadowColor = "#22e6ff"; ctx.shadowBlur = 24;
+    ctx.fillStyle = "#22e6ff";
+    ctx.beginPath(); ctx.arc(x, o.y, o.r, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#eafcff";
+    ctx.beginPath(); ctx.arc(x, o.y, o.r * 0.45, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  // obstacles
+  for (const o of S.obstacles) {
+    const x = laneX[o.lane];
+    ctx.save();
+    ctx.shadowColor = o.kind === "spike" ? "#ff3355" : "#ff2d78";
+    ctx.shadowBlur = 20;
+    if (o.kind === "spike") {
+      ctx.fillStyle = "#ff3355";
+      ctx.beginPath();
+      ctx.moveTo(x - o.w / 2, o.y + o.h / 2);
+      ctx.lineTo(x, o.y - o.h / 2);
+      ctx.lineTo(x + o.w / 2, o.y + o.h / 2);
+      ctx.closePath(); ctx.fill();
+    } else {
+      ctx.fillStyle = "#c81e5b";
+      const r = 12;
+      ctx.beginPath();
+      ctx.roundRect(x - o.w / 2, o.y - o.h / 2, o.w, o.h, r);
+      ctx.fill();
+      ctx.fillStyle = "#ff7ab0";
+      ctx.fillRect(x - o.w / 2 + 10, o.y - 8, o.w - 20, 6);
+    }
+    ctx.restore();
+  }
+  // particles
+  for (const p of S.particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (S.started && !S.over) drawShip(S.shipX, shipY);
+  // floaters
+  ctx.font = "bold 34px 'Segoe UI', system-ui, sans-serif";
+  ctx.textAlign = "center";
+  for (const f of S.floaters) {
+    ctx.globalAlpha = Math.max(0, f.life);
+    ctx.fillStyle = "#7df9ff";
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  // HUD
+  if (S.started || S.over) {
+    ctx.textAlign = "left";
+    ctx.font = "bold 44px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.shadowColor = "#22e6ff"; ctx.shadowBlur = 12;
+    ctx.fillText("SCORE " + Math.floor(S.score), 28, 64);
+    ctx.shadowBlur = 0;
+    ctx.font = "bold 28px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = "#9beaff";
+    ctx.fillText("BEST " + S.best, 28, 104);
+    if (S.combo >= 2) {
+      ctx.fillStyle = "#ffd166";
+      ctx.font = "bold 34px 'Segoe UI', system-ui, sans-serif";
+      ctx.fillText("COMBO x" + Math.min(S.combo, 8), 28, 152);
+    }
+    // lives
+    ctx.textAlign = "right";
+    ctx.font = "44px 'Segoe UI', system-ui, sans-serif";
+    let hearts = "";
+    for (let i = 0; i < 3; i++) hearts += i < S.lives ? "❤" : "♡";
+    ctx.fillStyle = "#ff2d78";
+    ctx.fillText(hearts, W - 28, 66);
+    ctx.textAlign = "left";
+  }
+  // flash
+  if (S.flash > 0) {
+    ctx.fillStyle = "rgba(255,45,90," + (S.flash * 0.45) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+  drawScreens();
+}
+
+function drawScreens() {
+  if (S.started && !S.over) return;
+  ctx.fillStyle = "rgba(5, 0, 16, 0.62)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  if (!S.started && !S.over) {
+    ctx.shadowColor = "#ff2d78"; ctx.shadowBlur = 30;
+    ctx.fillStyle = "#ff2d78";
+    ctx.font = "900 " + Math.min(120, W * 0.15) + "px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("NEON", W / 2, H * 0.34);
+    ctx.fillStyle = "#22e6ff";
+    ctx.shadowColor = "#22e6ff";
+    ctx.fillText("RUSH", W / 2, H * 0.34 + Math.min(120, W * 0.15) + 8);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#eafcff";
+    ctx.font = "28px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("One prompt. One game.", W / 2, H * 0.34 + Math.min(120, W * 0.15) + 64);
+    ctx.fillStyle = "#ffd166";
+    ctx.font = "bold 30px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("← → dodge  •  grab orbs  •  3 lives", W / 2, H * 0.52);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 36px 'Segoe UI', system-ui, sans-serif";
+    const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 350);
+    ctx.globalAlpha = pulse;
+    ctx.fillText("TAP or press SPACE to start", W / 2, H * 0.62);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = "#9beaff";
+    ctx.font = "26px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("Best: " + S.best, W / 2, H * 0.68);
+  } else if (S.over) {
+    ctx.fillStyle = "#ff2d78";
+    ctx.shadowColor = "#ff2d78"; ctx.shadowBlur = 26;
+    ctx.font = "900 96px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("GAME OVER", W / 2, H * 0.36);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 52px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("Score: " + S.score, W / 2, H * 0.47);
+    ctx.fillStyle = "#ffd166";
+    ctx.font = "32px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("Best combo x" + S.bestCombo + "   •   Best " + S.best, W / 2, H * 0.53);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 36px 'Segoe UI', system-ui, sans-serif";
+    const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 350);
+    ctx.globalAlpha = pulse;
+    ctx.fillText("TAP or press SPACE to retry", W / 2, H * 0.63);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---- loop ----
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (S.started && !S.over) update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// ---- input ----
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") { move(-1); e.preventDefault(); }
+  else if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") { move(1); e.preventDefault(); }
+  else if (e.key === " " || e.key === "Enter") { if (!S.started) reset(); e.preventDefault(); }
+});
+let touchX = null;
+canvas.addEventListener("touchstart", (e) => { touchX = e.touches[0].clientX; e.preventDefault(); }, { passive: false });
+canvas.addEventListener("touchend", (e) => {
+  if (touchX === null) return;
+  const dx = e.changedTouches[0].clientX - touchX;
+  if (!S.started) { reset(); }
+  else if (dx < -30) move(-1);
+  else if (dx > 30) move(1);
+  touchX = null; e.preventDefault();
+}, { passive: false });
+canvas.addEventListener("mousedown", (e) => {
+  if (!S.started) { reset(); return; }
+  move(e.clientX < W / 2 ? -1 : 1);
+});
+
+// stars
+for (let i = 0; i < 90; i++) {
+  S.stars.push({ x: Math.random(), y: Math.random(), r: 1 + Math.random() * 2.4, tw: 0.5 + Math.random() * 2, ph: Math.random() * 6, vy: 8 + Math.random() * 22 });
+}
+
+resize();
+S.shipX = laneX[1]; S.targetX = laneX[1];
+requestAnimationFrame(frame);
+
+// debug state for the video recorder (steering only)
+window.NEON_RUSH = {
+  state: S,
+  laneX: () => laneX,
+  start: () => { if (!S.started) reset(); }
+};
+</script>
+</body>
+</html>
